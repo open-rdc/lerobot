@@ -99,11 +99,21 @@ def _error(num_steps: int, solver: str) -> float:
     return float((out - exact).abs().max())
 
 
-def test_euler_is_the_default():
-    """既定は euler のまま。設定を書かない既存のチェックポイントの挙動を変えない。"""
+def test_default_is_heun_with_four_steps():
+    """既定は (heun, num_steps=4)。
+
+    実測で旧既定 (euler, 10) に対し「評価回数 10→8 に減って誤差は約半分」と
+    確認できたため、速度・精度の両方で勝つこの組み合わせを既定にしている。
+    num_steps だけ、または ode_solver だけを変えると評価回数が意図せず倍増するので、
+    対で固定されていることをテストで守る。
+    """
     from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
 
-    assert SmolVLAConfig().ode_solver == "euler"
+    cfg = SmolVLAConfig()
+    assert cfg.ode_solver == "heun"
+    assert cfg.num_steps == 4
+    nfe = cfg.num_steps * (2 if cfg.ode_solver == "heun" else 1)
+    assert nfe == 8, "既定の評価回数は8回（旧既定 euler N=10 の10回より少ない）"
 
 
 def test_euler_matches_hand_computed_recurrence():

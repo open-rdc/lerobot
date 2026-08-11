@@ -69,26 +69,42 @@ class SmolVLAConfig(PreTrainedConfig):
     # Tokenizer
     tokenizer_max_length: int = 48
 
-    # Decoding
-    num_steps: int = 10
+    # ══════════════════════════════════════════════════════════════════════════
+    # Decoding — 推論時にフローマッチングのODEをどう解くか
+    #
+    # ★ num_steps と ode_solver は必ず対で見ること。
+    #   推論時間は「ステップ数」ではなく「速度場の評価回数」に比例し、
+    #   評価回数 = num_steps * (heun なら 2、euler なら 1) だから。
+    #   heun のまま num_steps=10 にすると評価20回になり、倍の時間がかかる。
+    # ══════════════════════════════════════════════════════════════════════════
+
+    # 既定は 4。ode_solver="heun" と対で、評価回数は 8。
+    # euler に戻す場合は 10 に上げること(評価回数10回で従来と同じになる)。
+    num_steps: int = 4
 
     # フローマッチングのODE `dx/dt = v(x, t, obs)` を t=1→0 へ積分する解法。
     #
-    #   "euler" : 陽的オイラー法(1段1次)。評価回数 = num_steps。大域誤差 O(h)。既定。
-    #   "heun"  : Heun法(2段2次の陽的ルンゲクッタ)。評価回数 = 2 * num_steps。大域誤差 O(h^2)。
+    #   "euler" : 陽的オイラー法(1段1次)。評価回数 = num_steps。大域誤差 O(h)。
+    #   "heun"  : Heun法(2段2次の陽的ルンゲクッタ)。評価回数 = 2*num_steps。大域誤差 O(h^2)。既定。
     #             ① 予測子 x* = x + h*v(x, t)
     #             ② 再評価 v* = v(x*, t-h)
     #             ③ 修正子 x_next = x + h*(v + v*)/2
     #
-    # 評価回数を揃えた実測(RTX A4500 / smolvla_orne_tc_ms_rec5 / 実データ32フレーム×3ノイズ):
+    # 評価回数を揃えた実測(RTX A4500 / smolvla_orne_tc_ms_rec5 / 実データ32フレーム×3ノイズ、
+    # 同じノイズを固定して参照解 Heun N=100 との dyaw 誤差を測定):
     #   評価6回  euler N=6  誤差0.1144  vs  heun N=3  誤差0.0809   -> heunが約1.4分の1
     #   評価8回  euler N=8  誤差0.0876  vs  heun N=4  誤差0.0469   -> heunが約2分の1
     #   評価10回 euler N=10 誤差0.0733  vs  heun N=5  誤差0.0331   -> heunが約2.2分の1
     # 評価4回以下ではステップ幅が大きすぎて修正子が割に合わず euler が勝つ。
     #
-    # 既定の euler N=10(評価10回)に対し、heun N=4 は評価8回で誤差が約1.6〜1.8分の1になる
-    # (速度・精度の両方で有利)。切り替えるときは num_steps も併せて下げること。
-    ode_solver: str = "euler"
+    # 既定を (heun, 4) にしているのは、旧既定 (euler, 10) に対して評価回数が 10 -> 8 に減り、
+    # かつ誤差が約1.6〜1.8分の1になる、つまり速度と精度の両方で勝つと実測できたため。
+    # 収束次数も実測で euler 0.86〜0.93 / heun 1.73〜1.83 と理論値(1 / 2)の85〜93%が出ている。
+    #
+    # ⚠ 旧チェックポイントの config.json には ode_solver が無いため、読み込むとこの既定
+    #   ("heun") が効く。従来と完全に同じ挙動にしたい場合は ode_solver="euler",
+    #   num_steps=10 を明示すること。
+    ode_solver: str = "heun"
 
     # Attention utils
     use_cache: bool = True
