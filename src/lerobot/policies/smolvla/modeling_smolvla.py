@@ -73,6 +73,15 @@ from ..utils import (
 from .configuration_smolvla import SmolVLAConfig
 from .smolvlm_with_expert import SmolVLMWithExpertModel
 
+# フローマッチングのODEを解く方法。詳細は SmolVLAConfig.ode_solver を参照。
+_ODE_SOLVERS = frozenset({"euler", "heun"})
+
+# denoise_step に渡す時刻の下限。学習時の時刻分布 sample_time() が
+# Beta(1.5, 1.0) * 0.999 + 0.001 で下限 0.001 なので、それより小さい時刻は
+# モデルが一度も見ていない。Heun法の最終ステップの予測子が t=0 を評価しようと
+# するため、ここで打ち止めにして分布外の入力を避ける。
+_MIN_DENOISE_TIME = 1e-3
+
 
 class ActionSelectKwargs(TypedDict, total=False):
     inference_delay: int | None
@@ -916,6 +925,16 @@ class VLAFlowMatching(nn.Module):
         num_steps = self.config.num_steps
         dt = -1.0 / num_steps
 
+        solver = getattr(self.config, "ode_solver", "euler")
+        if solver not in _ODE_SOLVERS:
+            raise ValueError(
+                f"ode_solver は {sorted(_ODE_SOLVERS)} のいずれかにしてください (指定値: {solver!r})"
+            )
+        if solver == "heun" and self._rtc_enabled():
+            # RTC は denoise_step を自前で包んで前チャンクとの整合を取るため、
+            # 修正子をどう挟むべきかが自明でない。推測で組まずに明示的に弾く。
+            raise NotImplementedError("ode_solver='heun' は RTC 有効時には未対応です")
+
         _denoise_start = _time.perf_counter()
         x_t = noise
         for step in range(num_steps):
@@ -946,6 +965,25 @@ class VLAFlowMatching(nn.Module):
             else:
                 v_t = denoise_step_partial_call(x_t)
 
+                if solver == "heun":
+                    # ① 予測子で仮に1ステップ進み、② その着地点で速度を測り直して、
+                    # ③ 2つの平均で進み直す。1ステップあたりの評価回数は2回になる。
+                    #
+                    # 最終ステップの着地点は t=0 だが、学習時の時刻分布は
+                    # sample_time() が Beta(1.5,1.0)*0.999+0.001 で下限 0.001 なので、
+                    # そこで打ち止めにして分布外の時刻を与えない。
+                    time_next = max(1.0 + (step + 1) * dt, _MIN_DENOISE_TIME)
+                    time_next_tensor = torch.tensor(
+                        time_next, dtype=torch.float32, device=device
+                    ).expand(bsize)
+                    v_next = self.denoise_step(
+                        x_t=x_t + dt * v_t,
+                        prefix_pad_masks=prefix_pad_masks,
+                        past_key_values=past_key_values,
+                        timestep=time_next_tensor,
+                    )
+                    v_t = 0.5 * (v_t + v_next)
+
             x_t = x_t + dt * v_t
 
             if self.rtc_processor is not None and self.rtc_processor.is_debug_enabled():
@@ -955,11 +993,14 @@ class VLAFlowMatching(nn.Module):
             torch.cuda.synchronize()
         _denoise_ms = (_time.perf_counter() - _denoise_start) * 1000.0
         _hits, _total = getattr(self, "_last_embed_cache_info", (0, len(images)))
+        # 推論時間は「ステップ数」ではなく「速度場の評価回数」に比例する
+        # (実測でも1評価あたりの時間は解法によらず一定だった)。Heun は1ステップ2評価。
+        _nfe = num_steps * (2 if solver == "heun" else 1)
         print(
             f"[smolvla-latency] embed_images(cache {_hits}/{_total} hit)={_embed_ms:.0f}ms  "
             f"prefix_transformer={_prefix_ms:.0f}ms  "
-            f"denoise(expert x{num_steps})={_denoise_ms:.0f}ms  "
-            f"(~{_denoise_ms / num_steps:.0f}ms/step)  "
+            f"denoise({solver} N={num_steps}, expert x{_nfe})={_denoise_ms:.0f}ms  "
+            f"(~{_denoise_ms / _nfe:.0f}ms/eval)  "
             f"total={_embed_ms + _prefix_ms + _denoise_ms:.0f}ms",
             flush=True,
         )

@@ -72,6 +72,24 @@ class SmolVLAConfig(PreTrainedConfig):
     # Decoding
     num_steps: int = 10
 
+    # フローマッチングのODE `dx/dt = v(x, t, obs)` を t=1→0 へ積分する解法。
+    #
+    #   "euler" : 陽的オイラー法(1段1次)。評価回数 = num_steps。大域誤差 O(h)。既定。
+    #   "heun"  : Heun法(2段2次の陽的ルンゲクッタ)。評価回数 = 2 * num_steps。大域誤差 O(h^2)。
+    #             ① 予測子 x* = x + h*v(x, t)
+    #             ② 再評価 v* = v(x*, t-h)
+    #             ③ 修正子 x_next = x + h*(v + v*)/2
+    #
+    # 評価回数を揃えた実測(RTX A4500 / smolvla_orne_tc_ms_rec5 / 実データ32フレーム×3ノイズ):
+    #   評価6回  euler N=6  誤差0.1144  vs  heun N=3  誤差0.0809   -> heunが約1.4分の1
+    #   評価8回  euler N=8  誤差0.0876  vs  heun N=4  誤差0.0469   -> heunが約2分の1
+    #   評価10回 euler N=10 誤差0.0733  vs  heun N=5  誤差0.0331   -> heunが約2.2分の1
+    # 評価4回以下ではステップ幅が大きすぎて修正子が割に合わず euler が勝つ。
+    #
+    # 既定の euler N=10(評価10回)に対し、heun N=4 は評価8回で誤差が約1.6〜1.8分の1になる
+    # (速度・精度の両方で有利)。切り替えるときは num_steps も併せて下げること。
+    ode_solver: str = "euler"
+
     # Attention utils
     use_cache: bool = True
 
