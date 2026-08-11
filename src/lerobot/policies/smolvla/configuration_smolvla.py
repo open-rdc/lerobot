@@ -29,15 +29,21 @@ class SmolVLAConfig(PreTrainedConfig):
     chunk_size: int = 50
     n_action_steps: int = 50
 
-    # ACTIONはIDENTITY: waypoint形式([x,y,cos,sin]の絶対姿勢chunk)ではWaypointRebaseProcessorStepが
-    # 独自スケール(WAYPOINT_POS_SCALE)で正規化するため、データセット統計ベースのMEAN_STDは使わない。
-    # meta/stats.jsonのaction統計(生の絶対座標なので巨大な値になりうる)をそのまま適用すると
-    # rebase後の小さな相対オフセットのスケールと噛み合わず学習が破綻するため。
+    # ACTIONは上流と同じMEAN_STDを既定にする。速度指令(action_dim=2の[dx_body, dyaw])では
+    # dyawがmean≈0/std≈0.02と情報がばらつき側にしかなく、正規化しないと旋回量が学習されにくい
+    # (実機でカーブが膨らむ形で現れた)。ここを黙ってIDENTITYにすると、明示指定を忘れた学習が
+    # 静かに別物になるため、既定は安全側に倒す。
+    #
+    # waypoint形式([x,y,cos,sin]の絶対姿勢chunk / action_dim=4)を使う場合だけIDENTITYにすること。
+    # WaypointRebaseProcessorStepが独自スケール(WAYPOINT_POS_SCALE)で正規化するので、
+    # データセット統計ベースのMEAN_STDと二重にかかる。meta/stats.jsonのaction統計は生の絶対座標で
+    # 巨大な値になりうるため、rebase後の小さな相対オフセットのスケールと噛み合わず学習が破綻する。
+    # 指定方法: --policy.normalization_mapping='{"VISUAL":"IDENTITY","STATE":"MEAN_STD","ACTION":"IDENTITY"}'
     normalization_mapping: dict[str, NormalizationMode] = field(
         default_factory=lambda: {
             "VISUAL": NormalizationMode.IDENTITY,
             "STATE": NormalizationMode.MEAN_STD,
-            "ACTION": NormalizationMode.IDENTITY,
+            "ACTION": NormalizationMode.MEAN_STD,
         }
     )
 

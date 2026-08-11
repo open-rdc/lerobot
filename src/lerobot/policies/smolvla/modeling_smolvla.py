@@ -53,6 +53,7 @@ policy = SmolVLAPolicy.from_pretrained("lerobot/smolvla_base")
 """
 
 import math
+import time as _time
 from collections import deque
 from typing import TypedDict, Unpack
 
@@ -77,6 +78,12 @@ class ActionSelectKwargs(TypedDict, total=False):
     inference_delay: int | None
     prev_chunk_left_over: Tensor | None
     execution_horizon: int | None
+    # フレーム単位の画像埋め込みキャッシュ。呼び出し側(navigation.py)が各カメラスロットの
+    # 画像に安定したid(フレーム識別子)を割り当て、同じidを渡す限りvision encoderの再計算を
+    # スキップできる。時系列3枚(camera1/2/3)は履歴バッファのスライドにより後続の呼び出しで
+    # 同じ物理フレームを指すことが多いため有効。
+    image_ids: list[int] | None
+    image_embed_cache: dict[int, Tensor] | None
 
 
 def create_sinusoidal_pos_embedding(
@@ -635,7 +642,14 @@ class VLAFlowMatching(nn.Module):
         return time
 
     def embed_prefix(
-        self, images, img_masks, lang_tokens, lang_masks, state: torch.Tensor = None
+        self,
+        images,
+        img_masks,
+        lang_tokens,
+        lang_masks,
+        state: torch.Tensor = None,
+        image_ids: list[int] | None = None,
+        image_embed_cache: dict[int, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Embed images with SigLIP and language tokens with embedding layer to prepare
         for SmolVLM transformer processing.
@@ -643,6 +657,37 @@ class VLAFlowMatching(nn.Module):
         embs = []
         pad_masks = []
         att_masks = []
+
+        _num_img_slots = len(images)
+        _use_cache = (
+            image_ids is not None and image_embed_cache is not None and len(image_ids) == _num_img_slots
+        )
+
+        if _use_cache:
+            # 呼び出し側が渡した frame id ごとに、既に埋め込み済みなら再計算をスキップする。
+            # 時系列3枚(camera1=今/camera2=1秒前/camera3=2秒前)は履歴バッファのスライドにより
+            # 後続の呼び出しで同じ物理フレームを再び使うことが多いため有効。
+            _per_slot_img_embs: list[torch.Tensor | None] = [
+                image_embed_cache.get(_id) for _id in image_ids
+            ]
+            _missing_idx = [i for i, e in enumerate(_per_slot_img_embs) if e is None]
+            if _missing_idx:
+                _missing_imgs = torch.cat([images[i] for i in _missing_idx], dim=0)
+                _missing_embs = self.vlm_with_expert.embed_image(_missing_imgs)
+                _missing_split = _missing_embs.chunk(len(_missing_idx), dim=0)
+                for _slot_i, _emb in zip(_missing_idx, _missing_split, strict=True):
+                    _per_slot_img_embs[_slot_i] = _emb
+                    image_embed_cache[image_ids[_slot_i]] = _emb
+            # デバッグ用: 今回のヒット数/合計をsample_actionsのログ向けに残しておく。
+            self._last_embed_cache_info = (_num_img_slots - len(_missing_idx), _num_img_slots)
+        else:
+            # キャッシュ情報が無い呼び出し(学習時・他の利用元など)は従来どおり、3枚を
+            # バッチ次元に結合して1回のforwardにまとめる(逐次3回呼ぶより速い)。
+            _stacked_imgs = torch.cat(images, dim=0)
+            _stacked_img_embs = self.vlm_with_expert.embed_image(_stacked_imgs)
+            _per_slot_img_embs = list(_stacked_img_embs.chunk(_num_img_slots, dim=0))
+            self._last_embed_cache_info = (0, _num_img_slots)
+
         for _img_idx, (
             img,
             img_mask,
@@ -662,8 +707,7 @@ class VLAFlowMatching(nn.Module):
                 embs.append(image_start_token)
                 pad_masks.append(image_start_mask)
 
-            img_emb = self.vlm_with_expert.embed_image(img)
-            img_emb = img_emb
+            img_emb = _per_slot_img_embs[_img_idx]
 
             # Normalize image embeddings
             img_emb_dim = img_emb.shape[-1]
@@ -827,11 +871,34 @@ class VLAFlowMatching(nn.Module):
             actions_shape = (bsize, self.config.chunk_size, self.config.max_action_dim)
             noise = self.sample_noise(actions_shape, device)
 
+        image_ids = kwargs.get("image_ids")
+        image_embed_cache = kwargs.get("image_embed_cache")
+
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        _embed_start = _time.perf_counter()
+
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
-            images, img_masks, lang_tokens, lang_masks, state=state
+            images,
+            img_masks,
+            lang_tokens,
+            lang_masks,
+            state=state,
+            image_ids=image_ids,
+            image_embed_cache=image_embed_cache,
         )
+
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        _embed_ms = (_time.perf_counter() - _embed_start) * 1000.0
+
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        _prefix_start = _time.perf_counter()
+
         # Compute image and language key value cache
         _, past_key_values = self.vlm_with_expert.forward(
             attention_mask=prefix_att_2d_masks,
@@ -841,9 +908,15 @@ class VLAFlowMatching(nn.Module):
             use_cache=self.config.use_cache,
             fill_kv_cache=True,
         )
+
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        _prefix_ms = (_time.perf_counter() - _prefix_start) * 1000.0
+
         num_steps = self.config.num_steps
         dt = -1.0 / num_steps
 
+        _denoise_start = _time.perf_counter()
         x_t = noise
         for step in range(num_steps):
             time = 1.0 + step * dt
@@ -877,6 +950,19 @@ class VLAFlowMatching(nn.Module):
 
             if self.rtc_processor is not None and self.rtc_processor.is_debug_enabled():
                 self.rtc_processor.track(time=time, x_t=x_t, v_t=v_t)
+
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        _denoise_ms = (_time.perf_counter() - _denoise_start) * 1000.0
+        _hits, _total = getattr(self, "_last_embed_cache_info", (0, len(images)))
+        print(
+            f"[smolvla-latency] embed_images(cache {_hits}/{_total} hit)={_embed_ms:.0f}ms  "
+            f"prefix_transformer={_prefix_ms:.0f}ms  "
+            f"denoise(expert x{num_steps})={_denoise_ms:.0f}ms  "
+            f"(~{_denoise_ms / num_steps:.0f}ms/step)  "
+            f"total={_embed_ms + _prefix_ms + _denoise_ms:.0f}ms",
+            flush=True,
+        )
 
         return x_t
 
