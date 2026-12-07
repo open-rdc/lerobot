@@ -831,9 +831,16 @@ class VLAFlowMatching(nn.Module):
         if time is None:
             time = self.sample_time(actions.shape[0], actions.device)
 
-        time_expanded = time[:, None, None]
-        x_t = time_expanded * noise + (1 - time_expanded) * actions
-        u_t = noise - actions
+        regression = getattr(self.config, "action_head", "flow") == "regression"
+        if regression:
+            # 回帰: 入力は 0 の行動列と時刻 1 に固定，正解は行動列そのもの
+            time = torch.ones(actions.shape[0], dtype=torch.float32, device=actions.device)
+            x_t = torch.zeros_like(actions)
+            u_t = actions
+        else:
+            time_expanded = time[:, None, None]
+            x_t = time_expanded * noise + (1 - time_expanded) * actions
+            u_t = noise - actions
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
             images, img_masks, lang_tokens, lang_masks, state=state
         )
@@ -856,6 +863,8 @@ class VLAFlowMatching(nn.Module):
         # Original openpi code, upcast attention output
         suffix_out = suffix_out.to(dtype=torch.float32)
         v_t = self.action_out_proj(suffix_out)
+        if regression and getattr(self.config, "regression_loss", "l2") == "l1":
+            return F.l1_loss(u_t, v_t, reduction="none")
         losses = F.mse_loss(u_t, v_t, reduction="none")
         return losses
 
@@ -918,6 +927,15 @@ class VLAFlowMatching(nn.Module):
         if device.type == "cuda":
             torch.cuda.synchronize()
         _prefix_ms = (_time.perf_counter() - _prefix_start) * 1000.0
+
+        if getattr(self.config, "action_head", "flow") == "regression":
+            # 回帰: 行動側を 1 回だけ計算し，出力をそのまま行動列とする(初期ノイズは使わない)
+            return self.denoise_step(
+                prefix_pad_masks=prefix_pad_masks,
+                past_key_values=past_key_values,
+                x_t=torch.zeros(bsize, self.config.chunk_size, self.config.max_action_dim, dtype=torch.float32, device=device),
+                timestep=torch.ones(bsize, dtype=torch.float32, device=device),
+            )
 
         num_steps = self.config.num_steps
         dt = -1.0 / num_steps
