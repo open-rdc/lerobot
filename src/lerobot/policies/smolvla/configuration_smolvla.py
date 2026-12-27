@@ -99,6 +99,11 @@ class SmolVLAConfig(PreTrainedConfig):
     # Attention utils
     use_cache: bool = True
 
+    # 行動の出し方(2026-12-07)。flow = フローマッチング(今まで通り)。
+    # regression = 構造は変えず，行動側の入力を「0 の行動列 + 時刻 1」に固定して出力をそのまま行動列とする(1 回の計算，初期ノイズ・num_steps は使わない)
+    action_head: str = "flow"
+    regression_loss: str = "l2"  # regression の損失。l2(二乗誤差，flow と同じ) か l1
+
     # Finetuning settings
     freeze_vision_encoder: bool = True
     train_expert_only: bool = True
@@ -149,6 +154,10 @@ class SmolVLAConfig(PreTrainedConfig):
 
     def __post_init__(self):
         super().__post_init__()
+        if self.action_head not in ("flow", "regression"):
+            raise ValueError(f"action_head は flow か regression: {self.action_head}")
+        if self.regression_loss not in ("l2", "l1"):
+            raise ValueError(f"regression_loss は l2 か l1: {self.regression_loss}")
 
         """Input validation (not exhaustive)."""
         if self.n_action_steps > self.chunk_size:
