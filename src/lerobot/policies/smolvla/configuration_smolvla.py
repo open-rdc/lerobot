@@ -69,11 +69,40 @@ class SmolVLAConfig(PreTrainedConfig):
     # Tokenizer
     tokenizer_max_length: int = 48
 
-    # Decoding
-    num_steps: int = 10
+    # ══════════════════════════════════════════════════════════════════════════
+    # Decoding — フローマッチングのODE dx/dt = v(x, t, obs) を t=1→0 へ積分する
+    #
+    # 解法は Heun法(2段2次の陽的ルンゲクッタ)に固定している。
+    #   ① 予測子 x* = x + h*v(x, t)
+    #   ② 再評価 v* = v(x*, t-h)
+    #   ③ 修正子 x_next = x + h*(v + v*)/2
+    #
+    # ★ 推論時間は「ステップ数」ではなく「速度場の評価回数」に比例する。
+    #   Heun は1ステップ2評価なので **評価回数 = 2 * num_steps**。
+    #   num_steps=4 なら評価8回で、以前の陽的オイラー法 num_steps=10(評価10回)より速い。
+    #
+    # 実測(RTX A4500 / smolvla_orne_tc_ms_rec5 / 実データ32フレーム×3ノイズ、
+    # 同じノイズを固定して参照解 Heun N=100 との dyaw 誤差を測定):
+    #   評価6回  euler N=6  誤差0.1144  vs  heun N=3  誤差0.0809   -> heunが約1.4分の1
+    #   評価8回  euler N=8  誤差0.0876  vs  heun N=4  誤差0.0469   -> heunが約2分の1
+    #   評価10回 euler N=10 誤差0.0733  vs  heun N=5  誤差0.0331   -> heunが約2.2分の1
+    # 収束次数も実測で euler 0.86〜0.93 / heun 1.73〜1.83 と理論値(1 / 2)の85〜93%が出ており、
+    # この動作点は漸近域に入っている。
+    #
+    # ⚠ num_steps を 2 以下にする場合は注意。評価4回以下ではステップ幅が大きすぎて
+    #   修正子が割に合わず、1次のオイラー法のほうが正確になる領域に入る
+    #   (評価2回: euler N=2 が heun N=1 より 1.4〜1.5倍正確)。
+    #   その領域を使いたい場合は解法を選べる feat/heun-solver 以前の版を参照のこと。
+    # ══════════════════════════════════════════════════════════════════════════
+    num_steps: int = 4
 
     # Attention utils
     use_cache: bool = True
+
+    # 行動の出し方(2026-12-07)。flow = フローマッチング(今まで通り)。
+    # regression = 構造は変えず，行動側の入力を「0 の行動列 + 時刻 1」に固定して出力をそのまま行動列とする(1 回の計算，初期ノイズ・num_steps は使わない)
+    action_head: str = "flow"
+    regression_loss: str = "l2"  # regression の損失。l2(二乗誤差，flow と同じ) か l1
 
     # Finetuning settings
     freeze_vision_encoder: bool = True
@@ -125,6 +154,10 @@ class SmolVLAConfig(PreTrainedConfig):
 
     def __post_init__(self):
         super().__post_init__()
+        if self.action_head not in ("flow", "regression"):
+            raise ValueError(f"action_head は flow か regression: {self.action_head}")
+        if self.regression_loss not in ("l2", "l1"):
+            raise ValueError(f"regression_loss は l2 か l1: {self.regression_loss}")
 
         """Input validation (not exhaustive)."""
         if self.n_action_steps > self.chunk_size:
